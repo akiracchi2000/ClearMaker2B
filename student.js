@@ -1,4 +1,4 @@
-﻿// Configuration
+// Configuration
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbwU-nJJ30L4LKQmazH7dNsXzuvc4JfyetCZ-Q-BTDmTMlCjYZLPIoRGFtvI5tt3OmfP/exec';
 
 // State
@@ -776,10 +776,9 @@ async function evaluateAnswer() {
 
 [詳細]
 結果: 例 5問中4問正解
-点数: 正解数を総問題数で割って100点満点に換算した整数（例: 80点）
 読み取った解答と正誤:
 各問題について、途中式や解説は省き、答えと正誤のみを書いてください。
-未回答の小問も省略せず、「未回答: 不正解」と書いてください。
+未回答の小問も省略せず、「未回答設問: 不正解」と書いてください。
 形式例:
 (1) 正解: [答え]
 (2) 不正解: [答え]
@@ -800,8 +799,9 @@ async function evaluateAnswer() {
 分数は (11)/(3) のように書かず、必ず \\frac{11}{3} の形で書き、数式部分は $...$ で囲んでください。
 
 [躓き明細]
-不正解の小問ごとに「小問番号 | 躓き大分類 | 躓き小分類 | 原因詳細」の1行を出力。全問正解は「なし」のみ。
-大分類は「計算・式変形」「知識・解法」「問題の読み取り」「記述・提出」「その他」から1つ。小分類は、計算・式変形: 符号/計算/展開・因数分解/分数・約分/代入/その他、知識・解法: 公式/定義・性質/解法方針/場合分け/その他、問題の読み取り: 条件の見落とし/図表・グラフ/単位・範囲/その他、記述・提出: 答えの書き忘れ/途中式不足/未回答/判読不能/その他。`;
+不正解の小問のうち、生徒が何らかの回答・途中式・記述をしていて躓き原因を特定できるものだけ、「小問番号 | 躓き大分類 | 躓き小分類 | 原因詳細」の1行で出力してください。
+未回答・空欄・読み取れないだけの小問は、躓き明細には出力しないでください。躓き明細に出力できる行がない場合は「なし」のみ。
+大分類は「計算・式変形」「知識・解法」「問題の読み取り」「記述・提出」「その他」から1つ。小分類は、計算・式変形: 符号/計算/展開・因数分解/分数・約分/代入/その他、知識・解法: 公式/定義・性質/解法方針/場合分け/その他、問題の読み取り: 条件の見落とし/図表・グラフ/単位・範囲/その他、記述・提出: 答えの書き忘れ/途中式不足/判読不能/その他。`;
 
         const payload = {
             apiKey: 'server',
@@ -883,35 +883,34 @@ function displayResult(text) {
         if (detailSplit.length > 1) {
             detailText = detailSplit[1].trim();
         }
-    } else if (text.includes('合格')) {
-        badgeText = '合格';
-    } else if (text.includes('再チャレンジ') || text.includes('見直し')) {
-        badgeText = '再チャレンジ';
+    } else if (text.includes("合格")) {
+        badgeText = "合格";
+    } else if (text.includes("再チャレンジ") || text.includes("見直し")) {
+        badgeText = "再チャレンジ";
     }
 
-    if (badgeText.includes('合格')) {
-        els.resultBadge.className = 'result-badge pass';
-        els.resultBadge.textContent = '合格';
+    if (badgeText.includes("合格")) {
+        els.resultBadge.className = "result-badge pass";
+        els.resultBadge.textContent = "合格";
     } else {
-        els.resultBadge.className = 'result-badge retry';
-        els.resultBadge.textContent = '再チャレンジ';
+        els.resultBadge.className = "result-badge retry";
+        els.resultBadge.textContent = "再チャレンジ";
     }
 
-    const processedText = normalizeResultMarkdown(detailText);
-    const resultHtml = normalizeResultHtml(marked.parse(processedText, { breaks: true }));
+    const resultHtml = processResultMarkdownToHtml(detailText);
     els.resultContent.innerHTML = resultHtml;
     renderMath(els.resultContent);
 
-    els.resultSection.classList.remove('hidden');
+    els.resultSection.classList.remove("hidden");
     enterReviewMode();
-    showGradedProblem().catch(error => console.error('Failed to show graded problem', error));
+    showGradedProblem().catch(error => console.error("Failed to show graded problem", error));
     clearMismatchMessage();
     return badgeText;
 }
 
 async function toggleProblemFromResult() {
     if (!els.gradedProblemDisplay) return;
-    const shouldShow = els.gradedProblemDisplay.classList.contains('hidden');
+    const shouldShow = els.gradedProblemDisplay.classList.contains("hidden");
     if (!shouldShow) {
         hideGradedProblem();
         return;
@@ -920,7 +919,7 @@ async function toggleProblemFromResult() {
 }
 
 function enterReviewMode() {
-    if (els.appContent) els.appContent.classList.add('review-mode');
+    if (els.appContent) els.appContent.classList.add("review-mode");
 }
 
 function exitReviewMode() {
@@ -988,7 +987,7 @@ function showSaveWarning(error) {
     els.resultContent.prepend(warning);
 }
 
-function normalizeResultMarkdown(text) {
+function processResultMarkdownToHtml(text) {
     const mathBlocks = [];
     const normalizeMathCommands = value => value
         .replace(/\\leq\b|\\le\b/g, '\\leqq')
@@ -1011,15 +1010,15 @@ function normalizeResultMarkdown(text) {
         .replace(/\\ge\b/g, '≧')
         .replace(/\\lt\b/g, '<')
         .replace(/\\gt\b/g, '>')
-        .replace(/(-?)\\frac\{([^{}]+)\}\{([^{}]+)\}/g, (_, sign, numerator, denominator) => `$${sign}\\frac{${numerator}}{${denominator}}$`)
-        .replace(/(-?)\s*\((-?\d+)\)\/\((-?\d+)\)/g, (_, sign, numerator, denominator) => `$${sign}\\frac{${numerator}}{${denominator}}$`);
+        .replace(/(-?)\\frac\{([^{}]+)\}\{([^{}]+)\}/g, (_, sign, num, den) => storeMath(`$${sign}\\frac{${num}}{${den}}$`))
+        .replace(/(-?)\s*\((-?\d+)\)\/\((-?\d+)\)/g, (_, sign, num, den) => storeMath(`$${sign}\\frac{${num}}{${den}}$`));
 
-    normalized = normalized.replace(/MATHPLACEHOLDER(\d+)END/g, (_, index) => mathBlocks[Number(index)] || '');
-    return normalized;
-}
-
-function normalizeResultHtml(html) {
-    return html.replace(/\*\*(原因|正答|簡単な解法):\*\*/g, '<strong>$1:</strong>');
+    let html = marked.parse(normalized, { breaks: true });
+    
+    html = html.replace(/\*\*(原因|正答|簡単な解法):\*\*/g, '<strong>$1:</strong>');
+    
+    html = html.replace(/MATHPLACEHOLDER(\d+)END/g, (_, index) => mathBlocks[Number(index)] || '');
+    return html;
 }
 
 function showMismatchMessage(message) {
