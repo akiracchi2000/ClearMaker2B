@@ -1,8 +1,8 @@
-const CACHE_NAME = 'clear-maker-2b-v1.4.80';
+const CACHE_NAME = 'clear-maker-2b-v1.4.81';
 const APP_ASSETS = [
     './index.html',
-    './student.css?v=1.4.80',
-    './student.js?v=1.4.80',
+    './student.css?v=1.4.81',
+    './student.js?v=1.4.81',
 ];
 
 self.addEventListener('install', event => {
