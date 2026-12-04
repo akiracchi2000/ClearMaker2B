@@ -1,7 +1,7 @@
 // Configuration
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbwU-nJJ30L4LKQmazH7dNsXzuvc4JfyetCZ-Q-BTDmTMlCjYZLPIoRGFtvI5tt3OmfP/exec';
 
-const APP_VERSION = '1.4.92';
+const APP_VERSION = '1.4.93';
 
 // 通信まわりの設定
 const GRADE_TIMEOUT_MS = 150000;        // 添削: 2分30秒で打ち切り
@@ -151,6 +151,12 @@ const els = {
     adminCheckBtn: document.getElementById('admin-check-btn'),
 
     cameraInput: document.getElementById('camera-input'),
+    libraryInput: document.getElementById('library-input'),
+    libraryBtn: document.getElementById('library-btn'),
+    libraryHint: document.getElementById('library-hint'),
+    addLibraryBtn: document.getElementById('add-library-btn'),
+    cameraLibraryBtn: document.getElementById('camera-library-btn'),
+    cameraHint: document.getElementById('camera-hint'),
     uploadBtn: document.getElementById('upload-btn'),
     previewContainer: document.getElementById('preview-container'),
     imagePreviewList: document.getElementById('image-preview-list'),
@@ -184,6 +190,7 @@ const els = {
 let cameraState = {
     stream: null,
     facingMode: 'environment',
+    hintTimer: null,
 };
 
 function init() {
@@ -790,6 +797,16 @@ function setupEventListeners() {
 
     els.uploadBtn.addEventListener('click', openCamera);
     els.addMoreBtn.addEventListener('click', openCamera);
+    // カメラの許可画面が出ない端末でも使えるように、画像フォルダ（写真）から選べるようにする
+    const openLibrary = () => els.libraryInput.click();
+    if (els.libraryBtn) els.libraryBtn.addEventListener('click', openLibrary);
+    if (els.addLibraryBtn) els.addLibraryBtn.addEventListener('click', openLibrary);
+    if (els.cameraLibraryBtn) {
+        els.cameraLibraryBtn.addEventListener('click', () => {
+            stopCamera();
+            openLibrary();
+        });
+    }
     els.cameraShutterBtn.addEventListener('click', takePhoto);
     els.cameraSwitchBtn.addEventListener('click', switchCamera);
     els.cameraCloseBtn.addEventListener('click', stopCamera);
@@ -810,33 +827,12 @@ function setupEventListeners() {
     els.clearAllBtn.addEventListener('click', () => {
         state.images = [];
         els.cameraInput.value = '';
+        if (els.libraryInput) els.libraryInput.value = '';
         renderThumbnails();
     });
 
-    els.cameraInput.addEventListener('change', async (e) => {
-        const files = e.target.files;
-        if (!files || files.length === 0) return;
-
-        const originalText = els.uploadBtn.innerHTML;
-        try {
-            els.uploadBtn.disabled = true;
-            els.uploadBtn.innerHTML = '画像を処理中...';
-
-            for (let i = 0; i < files.length; i++) {
-                const result = await readFile(files[i]);
-                state.images.push(result);
-            }
-
-            els.cameraInput.value = '';
-            renderThumbnails();
-        } catch (error) {
-            alert('画像の読み込みに失敗しました。');
-            console.error(error);
-        } finally {
-            els.uploadBtn.disabled = false;
-            els.uploadBtn.innerHTML = originalText;
-        }
-    });
+    els.cameraInput.addEventListener('change', () => addImagesFromInput(els.cameraInput));
+    if (els.libraryInput) els.libraryInput.addEventListener('change', () => addImagesFromInput(els.libraryInput));
 
     if (els.screenshotBtn) {
         els.screenshotBtn.addEventListener('click', saveReviewScreenshot);
@@ -985,6 +981,43 @@ async function saveReviewScreenshot() {
         }
     }
 }
+// 撮影・画像フォルダから選んだ画像を読み込んで追加する（読めない画像は飛ばして知らせる）
+async function addImagesFromInput(inputEl) {
+    const files = Array.from(inputEl.files || []);
+    inputEl.value = '';
+    if (!files.length) return;
+
+    const buttons = [els.uploadBtn, els.libraryBtn, els.addMoreBtn, els.addLibraryBtn].filter(Boolean);
+    const originalText = els.uploadBtn.innerHTML;
+    let failed = 0;
+    try {
+        buttons.forEach(btn => { btn.disabled = true; });
+        els.uploadBtn.innerHTML = '画像を処理中...';
+        for (const file of files) {
+            try {
+                state.images.push(await readFile(file));
+            } catch (error) {
+                failed++;
+                console.error('Image read failed', file && file.name, error);
+            }
+        }
+        renderThumbnails();
+        if (failed) {
+            alert(failed === files.length
+                ? '画像を読み込めませんでした。JPEG や PNG の写真を選んでください。'
+                : `${files.length}枚のうち${failed}枚は読み込めませんでした。読み込めた画像だけ追加しています。`);
+        }
+    } finally {
+        buttons.forEach(btn => { btn.disabled = false; });
+        els.uploadBtn.innerHTML = originalText;
+    }
+}
+
+function setLibraryButtonVisible(isVisible) {
+    if (els.libraryBtn) els.libraryBtn.classList.toggle('hidden', !isVisible);
+    if (els.libraryHint) els.libraryHint.classList.toggle('hidden', !isVisible);
+}
+
 function renderThumbnails() {
     els.imagePreviewList.innerHTML = '';
 
@@ -992,6 +1025,7 @@ function renderThumbnails() {
         els.previewContainer.classList.add('hidden');
         els.evaluateBtn.classList.add('hidden');
         els.uploadBtn.classList.remove('hidden');
+        setLibraryButtonVisible(true);
         return;
     }
 
@@ -1017,6 +1051,7 @@ function renderThumbnails() {
     });
 
     els.uploadBtn.classList.add('hidden');
+    setLibraryButtonVisible(false);
     els.previewContainer.classList.remove('hidden');
     els.evaluateBtn.classList.remove('hidden');
     els.resultSection.classList.add('hidden');
@@ -1071,6 +1106,15 @@ async function openCamera() {
 
     try {
         els.cameraModal.classList.remove('hidden');
+        // 許可画面が出ないなどでカメラが映らないときは、画像フォルダから選べることを知らせる
+        if (els.cameraHint) {
+            els.cameraHint.classList.add('hidden');
+            clearTimeout(cameraState.hintTimer);
+            cameraState.hintTimer = setTimeout(() => {
+                const isShowing = !els.cameraModal.classList.contains('hidden');
+                if (isShowing && !(els.cameraVideo.videoWidth > 0)) els.cameraHint.classList.remove('hidden');
+            }, 5000);
+        }
         await startStream();
     } catch (err) {
         console.error('Error opening camera:', err);
@@ -1099,6 +1143,8 @@ async function startStream() {
 }
 
 function stopCamera() {
+    clearTimeout(cameraState.hintTimer);
+    if (els.cameraHint) els.cameraHint.classList.add('hidden');
     els.cameraModal.classList.add('hidden');
 }
 
@@ -1607,10 +1653,12 @@ function populateProblemSelect(round) {
 function resetImagesForNextProblem() {
     state.images = [];
     els.cameraInput.value = '';
+    if (els.libraryInput) els.libraryInput.value = '';
     els.imagePreviewList.innerHTML = '';
     els.previewContainer.classList.add('hidden');
     els.evaluateBtn.classList.add('hidden');
     els.uploadBtn.classList.remove('hidden');
+    setLibraryButtonVisible(true);
 }
 
 async function sendSavePayload(payload) {

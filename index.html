@@ -17,13 +17,13 @@
     <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" crossorigin="anonymous"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
     <!-- html2canvas は「画像で保存」を押したときに読み込む（student.js） -->
-    <link rel="stylesheet" href="student.css?v=1.4.92">
+    <link rel="stylesheet" href="student.css?v=1.4.93">
 </head>
 <body>
     <header class="app-header" style="align-items: center;">
         <div style="display: flex; align-items: baseline; gap: 8px;">
             <h1>Clear Maker 2B</h1>
-            <span style="font-size: 0.9rem; color: rgba(255, 255, 255, 0.8); font-weight: 600;">v1.4.92</span>
+            <span style="font-size: 0.9rem; color: rgba(255, 255, 255, 0.8); font-weight: 600;">v1.4.93</span>
         </div>
         <div class="header-actions">
             <button id="admin-check-btn" class="header-check-btn hidden" type="button">確認</button>
@@ -111,11 +111,13 @@
 
         <div class="upload-section">
             <input type="file" id="camera-input" accept="image/*" capture="environment" class="visually-hidden">
+            <input type="file" id="library-input" accept="image/*" multiple class="visually-hidden">
 
             <div id="preview-container" class="preview-container hidden">
                 <div id="image-preview-list" class="image-preview-list"></div>
                 <div class="preview-actions">
-                    <button id="add-more-btn" class="secondary-btn" type="button">追加する</button>
+                    <button id="add-more-btn" class="secondary-btn" type="button">＋ 撮影</button>
+                    <button id="add-library-btn" class="secondary-btn" type="button">＋ フォルダ</button>
                     <button id="clear-all-btn" class="secondary-btn" type="button">すべてクリア</button>
                 </div>
             </div>
@@ -123,6 +125,10 @@
             <button id="upload-btn" class="primary-btn large-btn" type="button">
                 解答を撮影・追加する
             </button>
+            <button id="library-btn" class="secondary-btn large-btn library-btn" type="button">
+                画像フォルダから選ぶ
+            </button>
+            <p id="library-hint" class="library-hint">カメラが使えないときは、先にスマホのカメラで撮影してから「画像フォルダから選ぶ」で選べます（複数枚まとめて選べます）。</p>
         </div>
 
         <div class="action-section">
@@ -144,17 +150,18 @@
             <video id="camera-video" autoplay playsinline title="Camera Viewfinder"></video>
             <div class="camera-controls">
                 <button id="camera-close-btn" class="camera-btn close" type="button" title="閉じる">×</button>
+                <div id="camera-hint" class="camera-hint hidden">カメラが映らないときは、右下の 📁 から画像フォルダの写真を選べます。</div>
                 <div class="camera-bottom-actions">
                     <button id="camera-switch-btn" class="camera-btn switch" type="button" title="カメラ切り替え">↻</button>
                     <button id="camera-shutter-btn" class="camera-btn shutter" type="button" title="撮影"></button>
-                    <div style="width: 50px;"></div>
+                    <button id="camera-library-btn" class="camera-btn library" type="button" title="画像フォルダから選ぶ">📁</button>
                 </div>
             </div>
         </div>
     </div>
 
     <canvas id="camera-canvas" style="display: none;"></canvas>
-    <script src="student.js?v=1.4.92"></script>
+    <script src="student.js?v=1.4.93"></script>
     <script>
         if ('serviceWorker' in navigator) {
             // 初回インストール時は再読み込みしない。更新時も、撮影中・添削中なら区切りまで待つ。
@@ -170,7 +177,7 @@
                 }
             });
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js?v=1.4.92', { updateViaCache: 'none' })
+                navigator.serviceWorker.register('./sw.js?v=1.4.93', { updateViaCache: 'none' })
                     .then(registration => {
                         registration.update();
                         window.setInterval(() => registration.update(), 60 * 60 * 1000);
