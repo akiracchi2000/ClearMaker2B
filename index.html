@@ -4,27 +4,37 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Clear Maker 2B (生徒用)</title>
+    <!-- 添削サーバー(GAS)への最初の接続を早めに済ませておく -->
+    <link rel="preconnect" href="https://script.google.com">
+    <link rel="preconnect" href="https://script.googleusercontent.com">
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=Noto+Sans+JP:wght@400;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
-    <link rel="stylesheet" href="student.css?v=1.4.81">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=Noto+Sans+JP:wght@400;700&display=swap" rel="stylesheet" crossorigin="anonymous">
+    <!-- バージョンを固定（未指定だと最新版に切り替わったときにファイルが無くなり、添削結果が表示できなくなる） -->
+    <script defer src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" crossorigin="anonymous">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" crossorigin="anonymous"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
+    <!-- html2canvas は「画像で保存」を押したときに読み込む（student.js） -->
+    <link rel="stylesheet" href="student.css?v=1.4.90">
 </head>
 <body>
     <header class="app-header" style="align-items: center;">
         <div style="display: flex; align-items: baseline; gap: 8px;">
             <h1>Clear Maker 2B</h1>
-            <span style="font-size: 0.9rem; color: rgba(255, 255, 255, 0.8); font-weight: 600;">v1.4.81</span>
+            <span style="font-size: 0.9rem; color: rgba(255, 255, 255, 0.8); font-weight: 600;">v1.4.90</span>
         </div>
         <div class="header-actions">
             <button id="admin-check-btn" class="header-check-btn hidden" type="button">確認</button>
             <button id="settings-btn" class="icon-btn" type="button" aria-label="設定">⚙</button>
         </div>
     </header>
+
+    <div id="update-banner" class="update-banner hidden" role="status">
+        <span>新しいバージョンがあります。区切りのよいところで更新してください。</span>
+        <button id="update-reload-btn" class="secondary-btn" type="button">今すぐ更新</button>
+    </div>
 
     <main class="app-content">
         <div id="setup-modal" class="modal hidden">
@@ -83,6 +93,7 @@
                         <option value="">-- 問題を選択 --</option>
                     </select>
                 </div>
+                <div id="problem-load-status" class="problem-load-status hidden" role="status"></div>
                 <p style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 8px;">解答する回を選んでください。選ぶと問題画像が表示されます。</p>
                 <div id="problem-accordion" class="problem-accordion"></div>
             </div>
@@ -122,7 +133,7 @@
 
         <div id="loading-indicator" class="loading hidden">
             <div class="spinner"></div>
-            <p>カガワ先生が添削中...<br>少しお待ちください</p>
+            <p id="loading-text">カガワ先生が添削中...<br>少しお待ちください</p>
         </div>
 
     </main>
@@ -142,17 +153,23 @@
     </div>
 
     <canvas id="camera-canvas" style="display: none;"></canvas>
-    <script src="student.js?v=1.4.81"></script>
+    <script src="student.js?v=1.4.90"></script>
     <script>
         if ('serviceWorker' in navigator) {
+            // 初回インストール時は再読み込みしない。更新時も、撮影中・添削中なら区切りまで待つ。
+            const hadController = !!navigator.serviceWorker.controller;
             let reloadingForUpdate = false;
             navigator.serviceWorker.addEventListener('controllerchange', () => {
-                if (reloadingForUpdate) return;
+                if (!hadController || reloadingForUpdate) return;
                 reloadingForUpdate = true;
-                window.location.reload();
+                if (typeof window.cm2bRequestAppUpdate === 'function') {
+                    window.cm2bRequestAppUpdate();
+                } else {
+                    window.location.reload();
+                }
             });
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js?v=1.4.81', { updateViaCache: 'none' })
+                navigator.serviceWorker.register('./sw.js?v=1.4.90', { updateViaCache: 'none' })
                     .then(registration => {
                         registration.update();
                         window.setInterval(() => registration.update(), 60 * 60 * 1000);
@@ -163,13 +180,3 @@
     </script>
 </body>
 </html>
-
-
-
-
-
-
-
-
-
-

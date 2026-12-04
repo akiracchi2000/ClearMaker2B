@@ -1,16 +1,105 @@
 // Configuration
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbwU-nJJ30L4LKQmazH7dNsXzuvc4JfyetCZ-Q-BTDmTMlCjYZLPIoRGFtvI5tt3OmfP/exec';
 
+const APP_VERSION = '1.4.90';
+
+// 通信まわりの設定
+const GRADE_TIMEOUT_MS = 150000;        // 添削: 2分30秒で打ち切り
+const DEFAULT_TIMEOUT_MS = 45000;       // 問題一覧・画像・保存
+const GRADE_START_JITTER_MS = 800;      // 一斉送信を少しだけずらす（旧版は最大5秒待っていた）
+const PROBLEM_LIST_CACHE_KEY = 'cm2b_problem_list_cache_v1';
+const PENDING_SAVES_KEY = 'cm2b_pending_saves_v1';
+const PENDING_SAVES_MAX = 30;
+const IMAGE_CACHE_NAME = 'cm2b-problem-images-v1';
+const IMAGE_MEMORY_CACHE_MAX = 12;
+
 // State
 let state = {
     studentId: '',
     studentName: '',
     images: [],
     gradedProblem: null,
+    isGrading: false,
 };
 let problemData = {};
 const PROGRESS_STORAGE_PREFIX = 'student_problem_progress_';
 const ACHIEVEMENT_STORAGE_PREFIX = 'student_achievement_stars_';
+
+/* ------------------------------------------------------------------ */
+/* 通信                                                                */
+/* ------------------------------------------------------------------ */
+
+class GasRequestError extends Error {
+    constructor(message, options = {}) {
+        super(message);
+        this.name = 'GasRequestError';
+        this.retryable = !!options.retryable;
+        this.code = options.code || '';
+        this.data = options.data || null;
+    }
+}
+
+// GAS へ POST して JSON を受け取る。タイムアウト・HTMLエラーページ・通信断を分かりやすいエラーにする。
+async function postToGas(body, options = {}) {
+    const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    let response;
+    try {
+        response = await fetch(GAS_API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify(body),
+            signal: controller ? controller.signal : undefined,
+        });
+    } catch (error) {
+        if (error && error.name === 'AbortError') {
+            throw new GasRequestError('サーバーからの応答が時間内に返ってきませんでした。通信状況を確認して、もう一度試してください。', { code: 'timeout' });
+        }
+        throw new GasRequestError('サーバーに接続できませんでした。通信状況を確認してください。', { retryable: true, code: 'network' });
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+
+    const text = await response.text();
+    let json = null;
+    try {
+        json = JSON.parse(text);
+    } catch (error) {
+        // GAS が混雑時に返すHTMLのエラーページなど
+        throw new GasRequestError(`サーバーが混み合っているか、一時的なエラーが起きました。(HTTP ${response.status})`, {
+            retryable: true,
+            code: 'invalid_response',
+        });
+    }
+
+    if (!response.ok && !json.error) {
+        throw new GasRequestError(`サーバーでエラーが発生しました。(HTTP ${response.status})`, {
+            retryable: response.status >= 500 || response.status === 429,
+            code: `http_${response.status}`,
+            data: json,
+        });
+    }
+    return json;
+}
+
+// 失敗したら少し待ってやり直す（retryable なエラーのときだけ）
+async function postToGasWithRetry(body, options = {}) {
+    const retries = options.retries == null ? 2 : options.retries;
+    let lastError = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            return await postToGas(body, options);
+        } catch (error) {
+            lastError = error;
+            if (!error.retryable || attempt >= retries) break;
+            if (typeof options.onRetry === 'function') options.onRetry(attempt + 1, error);
+            await wait(1500 * (attempt + 1) + Math.floor(Math.random() * 1500));
+        }
+    }
+    throw lastError;
+}
 
 // DOM Elements
 const els = {
@@ -23,6 +112,10 @@ const els = {
     problemSection: document.getElementById('problem-section'),
     roundSelect: document.getElementById('round-select'),
     problemSelect: document.getElementById('problem-select'),
+    problemLoadStatus: document.getElementById('problem-load-status'),
+    loadingText: document.getElementById('loading-text'),
+    updateBanner: document.getElementById('update-banner'),
+    updateReloadBtn: document.getElementById('update-reload-btn'),
     problemDisplay: document.getElementById('problem-display'),
     problemDisplayLabel: document.getElementById('problem-display-label'),
     problemDisplayImage: document.getElementById('problem-display-image'),
@@ -90,42 +183,120 @@ function init() {
     setupEventListeners();
     updateAdminCheckButton();
     fetchAndSetupProblems();
+    // 前回保存できなかった添削結果があれば、少し待ってから送り直す
+    setTimeout(() => flushPendingSaves().catch(error => console.error('Pending save flush failed', error)), 3000);
+}
+
+/* ------------------------------------------------------------------ */
+/* 問題一覧（前回の一覧をすぐ表示し、裏で最新に更新する）                  */
+/* ------------------------------------------------------------------ */
+
+function readProblemListCache() {
+    try {
+        const cached = JSON.parse(localStorage.getItem(PROBLEM_LIST_CACHE_KEY) || 'null');
+        if (cached && cached.data && typeof cached.data === 'object') return cached;
+    } catch (error) {
+        console.warn('Problem list cache is broken', error);
+    }
+    return null;
+}
+
+function writeProblemListCache(data) {
+    try {
+        localStorage.setItem(PROBLEM_LIST_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data }));
+    } catch (error) {
+        console.warn('Problem list cache write failed', error);
+    }
+}
+
+function setProblemLoadStatus(message, options = {}) {
+    if (!els.problemLoadStatus) return;
+    els.problemLoadStatus.textContent = '';
+    if (!message) {
+        els.problemLoadStatus.classList.add('hidden');
+        return;
+    }
+    els.problemLoadStatus.className = `problem-load-status${options.isError ? ' is-error' : ''}`;
+    const text = document.createElement('span');
+    text.textContent = message;
+    els.problemLoadStatus.appendChild(text);
+    if (options.showRetry) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'secondary-btn problem-load-retry';
+        retry.textContent = 'もう一度読み込む';
+        retry.addEventListener('click', () => fetchAndSetupProblems());
+        els.problemLoadStatus.appendChild(retry);
+    }
+}
+
+function applyProblemData(rawData) {
+    const currentRound = els.roundSelect.value;
+    const currentProblemId = els.problemSelect.value;
+
+    problemData = normalizeProblemData(rawData);
+    renderProblemAccordion();
+    els.roundSelect.innerHTML = '<option value="">-- 回を選択 --</option>';
+    getRoundSelectKeys().forEach(round => {
+        const opt = document.createElement('option');
+        opt.value = round;
+        opt.textContent = round;
+        els.roundSelect.appendChild(opt);
+    });
+    els.roundSelect.disabled = !els.uraModeBanner.classList.contains('hidden');
+
+    // 表示中の回・問題があれば、そのまま選択を保つ
+    if (currentRound && problemData[currentRound]) {
+        els.roundSelect.value = currentRound;
+        populateProblemSelect(currentRound);
+        if (currentProblemId && problemData[currentRound].some(problem => problem.id === currentProblemId)) {
+            els.problemSelect.value = currentProblemId;
+        }
+    } else if (!currentRound) {
+        setProblemPickerVisible(true);
+    }
 }
 
 async function fetchAndSetupProblems() {
-    els.roundSelect.innerHTML = '<option value="">-- データ読込中... --</option>';
-    els.roundSelect.disabled = true;
-    els.problemSelect.disabled = true;
+    const cached = readProblemListCache();
+    const hasCached = !!(cached && Object.keys(cached.data).length);
 
-    try {
-        const response = await fetch(GAS_API_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify({ action: 'getProblems' }),
-        });
-        const json = await response.json();
-
-        if (json.status !== 'success' || !json.data) {
-            throw new Error(json.error || 'データ取得に失敗しました');
-        }
-
-        problemData = normalizeProblemData(json.data);
-        renderProblemAccordion();
-        els.roundSelect.innerHTML = '<option value="">-- 回を選択 --</option>';
-        getRoundSelectKeys().forEach(round => {
-            const opt = document.createElement('option');
-            opt.value = round;
-            opt.textContent = round;
-            els.roundSelect.appendChild(opt);
-        });
-        els.roundSelect.disabled = false;
-        setProblemPickerVisible(true);
-    } catch (e) {
-        console.error(e);
-        els.roundSelect.innerHTML = '<option value="">-- ???? --</option>';
-        if (els.problemAccordion) els.problemAccordion.innerHTML = `<div class="problem-accordion-empty">${escapeHtml(e.message || '?????????????????')}</div>`;
+    if (hasCached && !Object.keys(problemData).length) {
+        applyProblemData(cached.data);
+        setProblemLoadStatus('');
+    } else if (!hasCached) {
+        els.roundSelect.innerHTML = '<option value="">-- データ読込中... --</option>';
+        els.roundSelect.disabled = true;
+        els.problemSelect.disabled = true;
+        setProblemLoadStatus('問題の一覧を読み込んでいます...');
     }
 
+    try {
+        const json = await postToGasWithRetry({ action: 'getProblems' }, { retries: 2 });
+        if (json.status !== 'success' || !json.data) {
+            throw new GasRequestError(json.error || '問題の一覧を取得できませんでした。', { code: json.errorCode || '' });
+        }
+
+        const changed = !hasCached || JSON.stringify(cached.data) !== JSON.stringify(json.data);
+        writeProblemListCache(json.data);
+        if (changed) applyProblemData(json.data);
+        setProblemLoadStatus('');
+    } catch (e) {
+        console.error(e);
+        const message = e && e.message ? e.message : '問題の一覧を取得できませんでした。';
+        if (hasCached) {
+            // 前回の一覧で続行できる。時間外などの理由だけ控えめに出す。
+            setProblemLoadStatus(e.code === 'outside_hours' ? message : `最新の問題一覧を確認できませんでした（前回の一覧を表示しています）。${message}`, {
+                isError: e.code === 'outside_hours',
+                showRetry: e.code !== 'outside_hours',
+            });
+        } else {
+            els.roundSelect.innerHTML = '<option value="">-- 読み込みに失敗しました --</option>';
+            els.roundSelect.disabled = true;
+            if (els.problemAccordion) els.problemAccordion.innerHTML = `<div class="problem-accordion-empty">${escapeHtml(message)}</div>`;
+            setProblemLoadStatus(message, { isError: true, showRetry: e.code !== 'outside_hours' });
+        }
+    }
 }
 function updateUserInfo() {
     if (!state.studentId || !state.studentName) return;
@@ -162,24 +333,23 @@ async function validateSpreadsheetFromAdminButton() {
     els.adminCheckBtn.textContent = '確認中';
 
     try {
-        const response = await fetch(GAS_API_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify({ action: 'validateSpreadsheet', adminCode }),
-        });
-        const json = await response.json();
+        const json = await postToGas({ action: 'validateSpreadsheet', adminCode }, { timeoutMs: 90000 });
         const validation = json.validation || {};
         const errors = validation.errors || [];
         const warnings = validation.warnings || [];
 
         if (json.status === 'success') {
             const message = [
-                'チェックOKです。',
+                'チェックOKです。（サーバーのキャッシュも更新しました）',
                 `問題リスト: ${validation.problemSheetName || '一番左のシート'}`,
                 `有効な問題数: ${validation.problemCount || 0}`,
+                validation.model ? `AIモデル: ${validation.model}（思考レベル: ${validation.thinkingLevel || '-'}）` : '',
                 warnings.length ? `注意:\n${warnings.join('\n')}` : ''
             ].filter(Boolean).join('\n');
             alert(message);
+            // 生徒画面の一覧も最新にしておく
+            try { localStorage.removeItem(PROBLEM_LIST_CACHE_KEY); } catch (error) { /* noop */ }
+            fetchAndSetupProblems();
         } else {
             const message = json.error || (errors.length ? errors.join('\n') : 'チェックに失敗しました。');
             alert(message);
@@ -280,7 +450,7 @@ async function renderSelectedProblem() {
     els.problemDisplayMessage.textContent = '問題画像を読み込んでいます...';
 
     try {
-        const imageData = await fetchProblemImage(problem.id);
+        const imageData = await getProblemImageData(problem);
         if (els.problemSelect.value !== problem.id) return;
 
         if (imageData) {
@@ -309,20 +479,92 @@ async function renderSelectedProblem() {
 }
 
 async function fetchProblemImage(problemId) {
-    const response = await fetch(GAS_API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify({
-            action: 'getProblemImage',
-            problemId,
-        }),
-    });
-    if (!response.ok) {
-        throw new Error(`画像APIエラー: HTTP ${response.status}`);
-    }
-    const json = await response.json();
-    if (json.error) throw new Error(json.error);
+    const json = await postToGasWithRetry({ action: 'getProblemImage', problemId }, { retries: 2 });
+    if (json.error) throw new GasRequestError(json.error, { code: json.errorCode || '' });
     return json.status === 'success' ? json.imageData : '';
+}
+
+/* ------------------------------------------------------------------ */
+/* 問題画像のキャッシュ（同じ画像は2回目以降、端末から即表示）              */
+/* ------------------------------------------------------------------ */
+
+const problemImageMemory = new Map();
+const problemImageInflight = new Map();
+
+function getProblemImageCacheKey(problem) {
+    const id = encodeURIComponent(problem.id);
+    const version = encodeURIComponent(problem.imageVersion || 'v0');
+    return `./__problem_image__/${id}?v=${version}`;
+}
+
+function rememberProblemImage(key, dataUrl) {
+    problemImageMemory.delete(key);
+    problemImageMemory.set(key, dataUrl);
+    while (problemImageMemory.size > IMAGE_MEMORY_CACHE_MAX) {
+        problemImageMemory.delete(problemImageMemory.keys().next().value);
+    }
+}
+
+async function readProblemImageFromDevice(key) {
+    if (!('caches' in window)) return '';
+    try {
+        const cache = await caches.open(IMAGE_CACHE_NAME);
+        const response = await cache.match(key);
+        return response ? await response.text() : '';
+    } catch (error) {
+        return '';
+    }
+}
+
+async function writeProblemImageToDevice(problem, key, dataUrl) {
+    if (!('caches' in window)) return;
+    try {
+        const cache = await caches.open(IMAGE_CACHE_NAME);
+        // 同じ問題の古い版の画像を消してから保存する
+        const prefix = new URL(`./__problem_image__/${encodeURIComponent(problem.id)}?`, window.location.href).href;
+        const keys = await cache.keys();
+        await Promise.all(keys
+            .filter(request => request.url.startsWith(prefix))
+            .map(request => cache.delete(request)));
+        await cache.put(key, new Response(dataUrl, { headers: { 'Content-Type': 'text/plain' } }));
+    } catch (error) {
+        console.warn('Problem image device cache failed', error);
+    }
+}
+
+async function getProblemImageData(problem) {
+    if (!problem || !problem.id) return '';
+    const key = getProblemImageCacheKey(problem);
+    if (problemImageMemory.has(key)) {
+        const dataUrl = problemImageMemory.get(key);
+        rememberProblemImage(key, dataUrl);
+        return dataUrl;
+    }
+    if (problemImageInflight.has(key)) return problemImageInflight.get(key);
+
+    const task = (async () => {
+        // バージョン情報がある画像だけ端末に保存する（差し替え時に古い画像が残らないように）
+        if (problem.imageVersion) {
+            const fromDevice = await readProblemImageFromDevice(key);
+            if (fromDevice) {
+                rememberProblemImage(key, fromDevice);
+                return fromDevice;
+            }
+        }
+        const dataUrl = await fetchProblemImage(problem.id);
+        if (dataUrl) {
+            rememberProblemImage(key, dataUrl);
+            if (problem.imageVersion) writeProblemImageToDevice(problem, key, dataUrl);
+        }
+        return dataUrl;
+    })();
+
+    problemImageInflight.set(key, task);
+    try {
+        return await task;
+    } finally {
+        problemImageInflight.delete(key);
+    }
 }
 
 function clearProblemDisplay() {
@@ -500,17 +742,74 @@ function setupEventListeners() {
         els.resultSection.classList.add('hidden');
         hideGradedProblem();
         setProblemPickerVisible(true);
+        applyPendingAppUpdate();
     });
 
     els.startOtherTestBtn.addEventListener('click', startOtherTest);
+
+    if (els.updateReloadBtn) {
+        els.updateReloadBtn.addEventListener('click', () => window.location.reload());
+    }
+
+    // 画面に戻ってきたときに、保存できていない結果があれば送り直す
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            flushPendingSaves().catch(error => console.error('Pending save flush failed', error));
+        }
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* アプリの更新（授業中に勝手に再読み込みして撮影済みの写真を消さない）      */
+/* ------------------------------------------------------------------ */
+
+let pendingAppUpdate = false;
+
+function isAppBusy() {
+    return state.isGrading ||
+        state.images.length > 0 ||
+        !els.resultSection.classList.contains('hidden') ||
+        !els.cameraModal.classList.contains('hidden');
+}
+
+function requestAppUpdate() {
+    if (!isAppBusy()) {
+        window.location.reload();
+        return;
+    }
+    pendingAppUpdate = true;
+    if (els.updateBanner) els.updateBanner.classList.remove('hidden');
+}
+
+function applyPendingAppUpdate() {
+    if (pendingAppUpdate && !isAppBusy()) window.location.reload();
+}
+
+window.cm2bRequestAppUpdate = requestAppUpdate;
+
+const HTML2CANVAS_URL = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+let html2canvasLoader = null;
+
+// 画像保存ボタンを押したときだけ html2canvas を読み込む（起動を軽くするため）
+function loadHtml2Canvas() {
+    if (window.html2canvas) return Promise.resolve(window.html2canvas);
+    if (html2canvasLoader) return html2canvasLoader;
+    html2canvasLoader = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = HTML2CANVAS_URL;
+        script.crossOrigin = 'anonymous';
+        script.onload = () => window.html2canvas ? resolve(window.html2canvas) : reject(new Error('html2canvas not available'));
+        script.onerror = () => reject(new Error('html2canvas load failed'));
+        document.head.appendChild(script);
+    }).catch(error => {
+        html2canvasLoader = null;
+        throw error;
+    });
+    return html2canvasLoader;
 }
 
 async function saveReviewScreenshot() {
     if (!els.resultSection || els.resultSection.classList.contains('hidden')) return;
-    if (!window.html2canvas) {
-        alert('画像保存の準備がまだできていません。少し待ってからもう一度押してください。');
-        return;
-    }
 
     const originalText = els.screenshotBtn ? els.screenshotBtn.textContent : '';
     if (els.screenshotBtn) {
@@ -519,6 +818,13 @@ async function saveReviewScreenshot() {
     }
 
     try {
+        try {
+            await loadHtml2Canvas();
+        } catch (loadError) {
+            console.error(loadError);
+            alert('画像保存の準備ができませんでした。通信状況を確認して、もう一度押してください。');
+            return;
+        }
         const canvas = await html2canvas(els.resultSection, {
             backgroundColor: '#ffffff',
             scale: Math.min(2, window.devicePixelRatio || 1),
@@ -710,6 +1016,12 @@ function takePhoto() {
     let height = video.videoHeight;
     const maxWidth = 1000;
 
+    // カメラの準備ができる前にシャッターを押すと、真っ白な画像が送られてしまうのを防ぐ
+    if (!width || !height || video.readyState < 2) {
+        alert('カメラの準備中です。画面に映ってから、もう一度シャッターを押してください。');
+        return;
+    }
+
     if (width > maxWidth) {
         height = Math.round((height * maxWidth) / width);
         width = maxWidth;
@@ -748,14 +1060,17 @@ async function evaluateAnswer() {
         return;
     }
 
+    if (state.isGrading) return;
+    state.isGrading = true;
     els.evaluateBtn.disabled = true;
     els.evaluateBtn.classList.add('hidden');
     clearMismatchMessage();
     els.loadingIndicator.classList.remove('hidden');
     els.resultSection.classList.add('hidden');
+    const stopProgress = startLoadingProgress();
 
-    const randomDelay = Math.floor(Math.random() * 5000);
-    await new Promise(resolve => setTimeout(resolve, randomDelay));
+    // 一斉に押されたときに少しだけ分散させる（旧版の最大5秒待ちを短縮）
+    await wait(Math.floor(Math.random() * GRADE_START_JITTER_MS));
 
     try {
         const prompt = `
@@ -814,46 +1129,78 @@ async function evaluateAnswer() {
             },
         };
 
-        const response = await fetch(GAS_API_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify(payload),
+        // GAS が混雑していた場合だけ自動で送り直す（AIの混雑はGAS側で再試行済み）
+        const data = await postToGasWithRetry(payload, {
+            timeoutMs: GRADE_TIMEOUT_MS,
+            retries: 2,
+            onRetry: () => setLoadingMessage('混み合っているため、自動で送り直しています...'),
         });
-        const data = await response.json();
         els.loadingIndicator.classList.add('hidden');
 
         if (data.error) {
-            throw new Error(data.error);
+            throw new GasRequestError(data.error, { code: data.errorCode || '' });
         }
 
         const aiResponse = getAiResponseText(data);
         state.gradedProblem = gradedProblem;
         const badgeText = displayResult(aiResponse);
         if (badgeText) {
-            saveResultWithRetry(aiResponse, problemId).catch(error => {
+            saveResultWithRetry(aiResponse, problemId, gradedProblem).catch(error => {
                 console.error('Failed to save result after grading', error);
                 showSaveWarning(error);
             });
-            els.loadingIndicator.classList.add('hidden');
         }
     } catch (err) {
         console.error(err);
         alert('エラーが発生しました: ' + err.message);
         els.evaluateBtn.classList.remove('hidden');
     } finally {
+        stopProgress();
+        state.isGrading = false;
         els.loadingIndicator.classList.add('hidden');
         els.evaluateBtn.disabled = false;
+        applyPendingAppUpdate();
     }
 }
 
+const DEFAULT_LOADING_MESSAGE = 'カガワ先生が添削中...';
+
+function setLoadingMessage(message) {
+    if (!els.loadingText) return;
+    els.loadingText.dataset.message = message;
+}
+
+// 待ち時間の目安を表示する（何秒待っているか分かると、押し直しが減る）
+function startLoadingProgress() {
+    const started = Date.now();
+    setLoadingMessage(DEFAULT_LOADING_MESSAGE);
+    const render = () => {
+        if (!els.loadingText) return;
+        const seconds = Math.floor((Date.now() - started) / 1000);
+        const message = els.loadingText.dataset.message || DEFAULT_LOADING_MESSAGE;
+        const hint = seconds >= 40 ? '混み合っています。画面を閉じずにお待ちください' : '少しお待ちください';
+        els.loadingText.textContent = '';
+        els.loadingText.append(message, document.createElement('br'), `${hint}（${seconds}秒）`);
+    };
+    render();
+    const timer = setInterval(render, 1000);
+    return () => {
+        clearInterval(timer);
+        setLoadingMessage(DEFAULT_LOADING_MESSAGE);
+    };
+}
+
 function getAiResponseText(data) {
-    const text = data &&
+    const parts = (data &&
         data.candidates &&
         data.candidates[0] &&
         data.candidates[0].content &&
-        data.candidates[0].content.parts &&
-        data.candidates[0].content.parts[0] &&
-        data.candidates[0].content.parts[0].text;
+        data.candidates[0].content.parts) || [];
+    // 思考パートを除き、本文が複数パートに分かれていてもすべてつなげる
+    const text = parts
+        .filter(part => part && typeof part.text === 'string' && !part.thought)
+        .map(part => part.text)
+        .join('');
 
     if (text) return text;
 
@@ -954,7 +1301,7 @@ async function showGradedProblem() {
     els.gradedProblemMessage.textContent = '問題画像を読み込んでいます...';
 
     try {
-        const imageData = await fetchProblemImage(problem.id);
+        const imageData = await getProblemImageData(problem);
         if (els.gradedProblemDisplay.classList.contains('hidden')) return;
         if (imageData) {
             els.gradedProblemImage.src = imageData;
@@ -1013,12 +1360,22 @@ function processResultMarkdownToHtml(text) {
         .replace(/(-?)\\frac\{([^{}]+)\}\{([^{}]+)\}/g, (_, sign, num, den) => storeMath(`$${sign}\\frac{${num}}{${den}}$`))
         .replace(/(-?)\s*\((-?\d+)\)\/\((-?\d+)\)/g, (_, sign, num, den) => storeMath(`$${sign}\\frac{${num}}{${den}}$`));
 
-    let html = marked.parse(normalized, { breaks: true });
-    
+    let html = window.marked && typeof marked.parse === 'function'
+        ? marked.parse(normalized, { breaks: true })
+        : plainTextToHtml(normalized);
+
     html = html.replace(/\*\*(原因|正答|簡単な解法):\*\*/g, '<strong>$1:</strong>');
-    
-    html = html.replace(/MATHPLACEHOLDER(\d+)END/g, (_, index) => mathBlocks[Number(index)] || '');
+
+    // 数式は HTML として解釈されないようエスケープして戻す（$a<b$ などで表示が崩れるのを防ぐ）
+    html = html.replace(/MATHPLACEHOLDER(\d+)END/g, (_, index) => escapeHtml(mathBlocks[Number(index)] || ''));
     return html;
+}
+
+// Markdownライブラリが読み込めなかったときの予備表示
+function plainTextToHtml(text) {
+    return escapeHtml(text)
+        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\n/g, '<br>');
 }
 
 function showMismatchMessage(message) {
@@ -1043,6 +1400,7 @@ function startOtherTest() {
     els.roundSelect.value = '';
     populateProblemSelect('');
     setProblemPickerVisible(true);
+    applyPendingAppUpdate();
 }
 
 function selectStartProblemForRound(round) {
@@ -1146,47 +1504,115 @@ function resetImagesForNextProblem() {
     els.uploadBtn.classList.remove('hidden');
 }
 
-async function saveResultWithRetry(resultText, problemId) {
-    const payload = {
-        action: 'saveResult',
-        studentId: state.studentId,
-        studentName: state.studentName,
-        problemId: problemId || els.problemSelect.value || '',
-        resultText,
-    };
-
+async function sendSavePayload(payload) {
     let lastError = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-            const response = await fetch(GAS_API_URL, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain' },
-                body: JSON.stringify(payload),
-            });
-            const json = await response.json();
-            if (!response.ok || json.error || json.status !== 'success') {
-                throw new Error(json.error || `保存APIエラー: HTTP ${response.status}`);
+            const json = await postToGas(payload, { timeoutMs: DEFAULT_TIMEOUT_MS });
+            if (json.error || json.status !== 'success') {
+                throw new GasRequestError(json.error || '保存APIエラー', { retryable: true });
             }
             return json;
         } catch (e) {
             lastError = e;
             console.error(`Failed to save result to GAS (attempt ${attempt})`, e);
             if (attempt < 3) {
-                await wait(700 * attempt + Math.floor(Math.random() * 500));
+                await wait(1000 * attempt + Math.floor(Math.random() * 1000));
             }
         }
     }
+    throw lastError || new Error('保存に失敗しました');
+}
 
-    throw new Error(`添削結果ログへの保存に失敗しました。通信状況を確認してもう一度試してください。${lastError && lastError.message ? ` (${lastError.message})` : ''}`);
+async function saveResultWithRetry(resultText, problemId, problem) {
+    const payload = {
+        action: 'saveResult',
+        studentId: state.studentId,
+        studentName: state.studentName,
+        problemId: problemId || els.problemSelect.value || '',
+        problemLabel: problem && problem.label ? problem.label : '',
+        problemRound: problem ? findRoundForProblem(problem.id) : '',
+        resultText,
+        clientSavedAt: new Date().toISOString(),
+    };
+
+    try {
+        const json = await sendSavePayload(payload);
+        // つながったついでに、前に保存できなかった分も送る
+        flushPendingSaves().catch(error => console.error('Pending save flush failed', error));
+        return json;
+    } catch (lastError) {
+        const queued = addPendingSave(payload);
+        const suffix = queued
+            ? 'この端末に一時保存したので、次にアプリを開いたときに自動で送り直します。'
+            : '通信状況を確認してもう一度試してください。';
+        throw new Error(`添削結果ログへの保存に失敗しました。${suffix}${lastError && lastError.message ? ` (${lastError.message})` : ''}`);
+    }
+}
+
+function findRoundForProblem(problemId) {
+    return Object.keys(problemData).find(round => (problemData[round] || []).some(problem => problem.id === problemId)) || '';
+}
+
+function readPendingSaves() {
+    try {
+        const items = JSON.parse(localStorage.getItem(PENDING_SAVES_KEY) || '[]');
+        return Array.isArray(items) ? items : [];
+    } catch (error) {
+        return [];
+    }
+}
+
+function writePendingSaves(items) {
+    try {
+        if (items.length) localStorage.setItem(PENDING_SAVES_KEY, JSON.stringify(items));
+        else localStorage.removeItem(PENDING_SAVES_KEY);
+        return true;
+    } catch (error) {
+        console.warn('Pending save write failed', error);
+        return false;
+    }
+}
+
+function addPendingSave(payload) {
+    const items = readPendingSaves();
+    items.push(payload);
+    return writePendingSaves(items.slice(-PENDING_SAVES_MAX));
+}
+
+let flushingPendingSaves = false;
+
+async function flushPendingSaves() {
+    if (flushingPendingSaves) return;
+    const items = readPendingSaves();
+    if (!items.length) return;
+    flushingPendingSaves = true;
+    try {
+        const remaining = [];
+        for (const item of items) {
+            try {
+                await sendSavePayload(item);
+            } catch (error) {
+                remaining.push(item);
+            }
+        }
+        // 送っている間に増えた分も残す
+        const isSameSave = (a, b) => a.clientSavedAt === b.clientSavedAt && a.problemId === b.problemId && a.studentId === b.studentId;
+        const added = readPendingSaves().filter(item => !items.some(old => isSameSave(old, item)));
+        writePendingSaves(remaining.concat(added));
+    } finally {
+        flushingPendingSaves = false;
+    }
 }
 
 function wait(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function renderMath(element) {
+function renderMath(element, attempt = 0) {
     if (typeof renderMathInElement !== 'function') {
-        setTimeout(() => renderMath(element), 100);
+        // KaTeX の読み込みを最大15秒待つ（読み込めない場合も無限に待ち続けない）
+        if (attempt < 150) setTimeout(() => renderMath(element, attempt + 1), 100);
         return;
     }
 

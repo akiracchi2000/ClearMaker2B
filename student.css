@@ -789,3 +789,52 @@ button:disabled {
 
 
 
+
+/* v1.4.90: 問題一覧の読み込み状況 */
+.problem-load-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: #f8fafc;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    line-height: 1.5;
+    white-space: pre-line;
+}
+
+.problem-load-status.is-error {
+    border-color: #fecaca;
+    background: #fef2f2;
+    color: #991b1b;
+    font-weight: 700;
+}
+
+.problem-load-retry {
+    padding: 6px 12px;
+    font-size: 0.85rem;
+}
+
+/* v1.4.90: 新しいバージョンの案内（授業中に勝手に再読み込みしない） */
+.update-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px 12px;
+    padding: 8px 12px;
+    background: #fffbeb;
+    border-bottom: 1px solid #f59e0b;
+    color: #92400e;
+    font-size: 0.85rem;
+    font-weight: 700;
+}
+
+.update-banner .secondary-btn {
+    padding: 6px 12px;
+    font-size: 0.85rem;
+}
