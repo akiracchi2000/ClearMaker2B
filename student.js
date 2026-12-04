@@ -1,13 +1,14 @@
 // Configuration
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbwU-nJJ30L4LKQmazH7dNsXzuvc4JfyetCZ-Q-BTDmTMlCjYZLPIoRGFtvI5tt3OmfP/exec';
 
-const APP_VERSION = '1.4.91';
+const APP_VERSION = '1.4.92';
 
 // 通信まわりの設定
 const GRADE_TIMEOUT_MS = 150000;        // 添削: 2分30秒で打ち切り
 const DEFAULT_TIMEOUT_MS = 45000;       // 問題一覧・画像・保存
 const GRADE_START_JITTER_MS = 800;      // 一斉送信を少しだけずらす（旧版は最大5秒待っていた）
 const PROBLEM_LIST_CACHE_KEY = 'cm2b_problem_list_cache_v1';
+const TEACHER_CODE_KEY = 'cm2b_teacher_code';
 const PENDING_SAVES_KEY = 'cm2b_pending_saves_v1';
 const PENDING_SAVES_MAX = 30;
 const IMAGE_CACHE_NAME = 'cm2b-problem-images-v1';
@@ -39,8 +40,27 @@ class GasRequestError extends Error {
     }
 }
 
+// 先生のテスト利用：管理者モードのときだけ、保存した管理者確認コードを送る（公開前・時間外でも使える）
+function getTeacherCode() {
+    if (!isAdminMode()) return '';
+    try { return (localStorage.getItem(TEACHER_CODE_KEY) || '').trim(); } catch (error) { return ''; }
+}
+
+function askTeacherCode(message) {
+    const input = window.prompt(message || '先生用のテストモードです。管理者確認コードを入力してください。\n（この端末に保存され、生徒への公開前や時間外でも使えるようになります）');
+    if (input == null) return '';
+    const code = String(input).trim();
+    try {
+        if (code) localStorage.setItem(TEACHER_CODE_KEY, code);
+        else localStorage.removeItem(TEACHER_CODE_KEY);
+    } catch (error) { /* noop */ }
+    return code;
+}
+
 // GAS へ POST して JSON を受け取る。タイムアウト・HTMLエラーページ・通信断を分かりやすいエラーにする。
 async function postToGas(body, options = {}) {
+    const teacherCode = getTeacherCode();
+    if (teacherCode && body && !body.teacherCode) body = Object.assign({}, body, { teacherCode });
     const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -258,7 +278,14 @@ function applyProblemData(rawData) {
     }
 }
 
+let teacherCodeAskedOnce = false;
+
 async function fetchAndSetupProblems() {
+    // 管理者モードで初めて開いたときは、先生用のコードを聞いておく（キャンセルしたら生徒と同じ扱い）
+    if (isAdminMode() && !getTeacherCode() && !teacherCodeAskedOnce) {
+        teacherCodeAskedOnce = true;
+        askTeacherCode();
+    }
     const cached = readProblemListCache();
     const hasCached = !!(cached && Object.keys(cached.data).length);
 
@@ -285,6 +312,24 @@ async function fetchAndSetupProblems() {
     } catch (e) {
         console.error(e);
         const message = e && e.message ? e.message : '問題の一覧を取得できませんでした。';
+        // 先生なのに止められた＝コードが違う。1回だけ聞き直してやり直す
+        if (isAdminMode() && (e.code === 'not_open' || e.code === 'outside_hours') && !fetchAndSetupProblems.retriedWithCode) {
+            fetchAndSetupProblems.retriedWithCode = true;
+            if (askTeacherCode('管理者確認コードが違うか、まだ入力されていません。もう一度入力してください。\n（キャンセルすると生徒と同じ扱いになります）')) {
+                return fetchAndSetupProblems();
+            }
+        }
+        if (e.code === 'not_open') {
+            // 生徒への公開前：前回の一覧（夏期など）も出さない
+            try { localStorage.removeItem(PROBLEM_LIST_CACHE_KEY); } catch (error) { /* noop */ }
+            applyProblemData({});
+            els.roundSelect.innerHTML = '<option value="">-- まだ使えません --</option>';
+            els.roundSelect.disabled = true;
+            els.problemSelect.disabled = true;
+            if (els.problemAccordion) els.problemAccordion.innerHTML = `<div class="problem-accordion-empty">${escapeHtml(message)}</div>`;
+            setProblemLoadStatus(message, { isError: true, showRetry: false });
+            return;
+        }
         if (hasCached) {
             // 前回の一覧で続行できる。時間外などの理由だけ控えめに出す。
             setProblemLoadStatus(e.code === 'outside_hours' ? message : `最新の問題一覧を確認できませんでした（前回の一覧を表示しています）。${message}`, {
@@ -326,7 +371,7 @@ function updateAdminCheckButton() {
 async function validateSpreadsheetFromAdminButton() {
     if (!isAdminMode()) return;
 
-    const adminCode = window.prompt('管理者確認コードを入力してください。');
+    const adminCode = getTeacherCode() || askTeacherCode('管理者確認コードを入力してください。');
     if (!adminCode) return;
 
     const originalText = els.adminCheckBtn.textContent;
@@ -344,6 +389,7 @@ async function validateSpreadsheetFromAdminButton() {
                 'チェックOKです。（サーバーのキャッシュも更新しました）',
                 `問題リスト: ${validation.problemSheetName || '一番左のシート'}`,
                 `有効な問題数: ${validation.problemCount || 0}`,
+                json.studentAccess ? `生徒への公開: ${json.studentAccess}` : '',
                 validation.model ? `AIモデル: ${validation.model}（思考レベル: ${validation.thinkingLevel || '-'}）` : '',
                 warnings.length ? `注意:\n${warnings.join('\n')}` : ''
             ].filter(Boolean).join('\n');
@@ -352,6 +398,9 @@ async function validateSpreadsheetFromAdminButton() {
             try { localStorage.removeItem(PROBLEM_LIST_CACHE_KEY); } catch (error) { /* noop */ }
             fetchAndSetupProblems();
         } else {
+            if (/管理者確認コード/.test(json.error || '')) {
+                try { localStorage.removeItem(TEACHER_CODE_KEY); } catch (error) { /* noop */ }
+            }
             const message = json.error || (errors.length ? errors.join('\n') : 'チェックに失敗しました。');
             alert(message);
         }
