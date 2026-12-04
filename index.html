@@ -17,13 +17,13 @@
     <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" crossorigin="anonymous"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
     <!-- html2canvas は「画像で保存」を押したときに読み込む（student.js） -->
-    <link rel="stylesheet" href="student.css?v=1.4.90">
+    <link rel="stylesheet" href="student.css?v=1.4.91">
 </head>
 <body>
     <header class="app-header" style="align-items: center;">
         <div style="display: flex; align-items: baseline; gap: 8px;">
             <h1>Clear Maker 2B</h1>
-            <span style="font-size: 0.9rem; color: rgba(255, 255, 255, 0.8); font-weight: 600;">v1.4.90</span>
+            <span style="font-size: 0.9rem; color: rgba(255, 255, 255, 0.8); font-weight: 600;">v1.4.91</span>
         </div>
         <div class="header-actions">
             <button id="admin-check-btn" class="header-check-btn hidden" type="button">確認</button>
@@ -43,7 +43,8 @@
                 <p>生徒番号と氏名を登録してください。</p>
                 <div class="form-group">
                     <label for="student-id">生徒番号 / No.</label>
-                    <input type="text" id="student-id" placeholder="例: 0001">
+                    <input type="text" id="student-id" inputmode="numeric" placeholder="例: 1105">
+                    <p class="form-hint">中1は「1＋組＋番号」（1組5番 → 1105）、中2は「0＋組＋番号」（1組5番 → 0105）。自分の学年の回だけが表示されます。</p>
                 </div>
                 <div class="form-group">
                     <label for="student-name">氏名</label>
@@ -153,7 +154,7 @@
     </div>
 
     <canvas id="camera-canvas" style="display: none;"></canvas>
-    <script src="student.js?v=1.4.90"></script>
+    <script src="student.js?v=1.4.91"></script>
     <script>
         if ('serviceWorker' in navigator) {
             // 初回インストール時は再読み込みしない。更新時も、撮影中・添削中なら区切りまで待つ。
@@ -169,7 +170,7 @@
                 }
             });
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js?v=1.4.90', { updateViaCache: 'none' })
+                navigator.serviceWorker.register('./sw.js?v=1.4.91', { updateViaCache: 'none' })
                     .then(registration => {
                         registration.update();
                         window.setInterval(() => registration.update(), 60 * 60 * 1000);

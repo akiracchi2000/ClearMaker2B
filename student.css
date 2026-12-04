@@ -382,6 +382,13 @@ button:disabled {
     box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
 }
 
+.form-hint {
+    margin-top: 6px;
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: var(--text-secondary);
+}
+
 /* 添削結果 */
 .result-section {
     background: var(--bg-secondary);

@@ -1,4 +1,4 @@
-const APP_VERSION = '1.4.90';
+const APP_VERSION = '1.4.91';
 const CACHE_NAME = `clear-maker-2b-v${APP_VERSION}`;
 // バージョンをまたいで残すキャッシュ（ライブラリ・フォントと、問題画像）
 const CDN_CACHE_NAME = 'clear-maker-2b-cdn-v1';
@@ -92,7 +92,7 @@ self.addEventListener('fetch', event => {
 
     if (requestUrl.origin !== self.location.origin) return;
 
-    // ?v=1.4.90 のようにバージョンが付いたJS/CSSは中身が変わらないので、キャッシュを優先して即表示
+    // ?v=1.4.91 のようにバージョンが付いたJS/CSSは中身が変わらないので、キャッシュを優先して即表示
     if (isVersionedAsset(requestUrl)) {
         event.respondWith(
             caches.match(event.request).then(cached => cached || networkFirst(event))

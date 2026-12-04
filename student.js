@@ -1,7 +1,7 @@
 // Configuration
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbwU-nJJ30L4LKQmazH7dNsXzuvc4JfyetCZ-Q-BTDmTMlCjYZLPIoRGFtvI5tt3OmfP/exec';
 
-const APP_VERSION = '1.4.90';
+const APP_VERSION = '1.4.91';
 
 // 通信まわりの設定
 const GRADE_TIMEOUT_MS = 150000;        // 添削: 2分30秒で打ち切り
@@ -236,8 +236,9 @@ function applyProblemData(rawData) {
 
     problemData = normalizeProblemData(rawData);
     renderProblemAccordion();
+    const visibleRounds = getRoundSelectKeys();
     els.roundSelect.innerHTML = '<option value="">-- 回を選択 --</option>';
-    getRoundSelectKeys().forEach(round => {
+    visibleRounds.forEach(round => {
         const opt = document.createElement('option');
         opt.value = round;
         opt.textContent = round;
@@ -246,7 +247,7 @@ function applyProblemData(rawData) {
     els.roundSelect.disabled = !els.uraModeBanner.classList.contains('hidden');
 
     // 表示中の回・問題があれば、そのまま選択を保つ
-    if (currentRound && problemData[currentRound]) {
+    if (currentRound && problemData[currentRound] && visibleRounds.includes(currentRound)) {
         els.roundSelect.value = currentRound;
         populateProblemSelect(currentRound);
         if (currentProblemId && problemData[currentRound].some(problem => problem.id === currentProblemId)) {
@@ -391,8 +392,62 @@ function getRoundKeys() {
     return Object.keys(problemData);
 }
 
+/* ------------------------------------------------------------------ */
+/* 学年の出し分け                                                       */
+/*  生徒番号（4桁）の先頭1桁で学年を決め、回の名前が「中1」「中2」で始まる回は */
+/*  その学年の生徒にだけ表示する。学年の付いていない回（登録回など）は全員に表示。 */
+/*  学年が決まらない番号の生徒と、管理者モードでは全部の回を表示する。         */
+/*  ※ 年度が替わって番号の付け方が変わったら、ここを書き換える。             */
+/* ------------------------------------------------------------------ */
+const GRADE_BY_STUDENT_ID_PREFIX = {
+    '1': '中1', // 例: 1組5番 → 1105
+    '0': '中2', // 例: 1組5番 → 0105（夏期講習から使っている番号）
+};
+
+function toHalfWidthDigits(value) {
+    return String(value || '').replace(/[０-９]/g, char => String.fromCharCode(char.charCodeAt(0) - 0xFEE0));
+}
+
+function getStudentGrade(studentId = state.studentId) {
+    const id = toHalfWidthDigits(studentId).trim();
+    if (!/^\d{4}$/.test(id)) return '';
+    return GRADE_BY_STUDENT_ID_PREFIX[id[0]] || '';
+}
+
+function getRoundGrade(round) {
+    const match = toHalfWidthDigits(round).trim().match(/^中\s*(\d)/);
+    return match ? `中${match[1]}` : '';
+}
+
+function isRoundVisibleForStudent(round) {
+    if (isAdminMode()) return true;
+    const roundGrade = getRoundGrade(round);
+    if (!roundGrade) return true;
+    const studentGrade = getStudentGrade();
+    if (!studentGrade) return true;
+    return roundGrade === studentGrade;
+}
+
 function getRoundSelectKeys() {
-    return Object.keys(problemData);
+    return Object.keys(problemData).filter(isRoundVisibleForStudent);
+}
+
+function refreshRoundListForStudent() {
+    const currentRound = els.roundSelect.value;
+    applyProblemData(problemData);
+    if (currentRound && !getRoundSelectKeys().includes(currentRound)) {
+        // 別の学年の回を表示していたら、表示を消して選び直してもらう
+        exitReviewMode();
+        setUraModeVisible(false);
+        clearProblemDisplay();
+        resetImagesForNextProblem();
+        els.resultSection.classList.add('hidden');
+        clearMismatchMessage();
+        els.roundSelect.value = '';
+        populateProblemSelect('');
+        setProblemPickerVisible(true);
+        updateProblemAccordionActive('', '');
+    }
 }
 
 function compareRoundDesc(a, b) {
@@ -657,6 +712,7 @@ function setupEventListeners() {
             return;
         }
 
+        const previousRounds = getRoundSelectKeys().join('\n');
         els.studentIdInput.value = id;
         state.studentId = id;
         state.studentName = name;
@@ -665,6 +721,10 @@ function setupEventListeners() {
         updateUserInfo();
         updateAdminCheckButton();
         els.setupModal.classList.add('hidden');
+        // 生徒番号が変わって表示する学年が変わったら、回の一覧を作り直す
+        if (Object.keys(problemData).length && getRoundSelectKeys().join('\n') !== previousRounds) {
+            refreshRoundListForStudent();
+        }
     });
 
     els.settingsBtn.addEventListener('click', () => {
