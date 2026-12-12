@@ -1,7 +1,7 @@
 // Configuration
 const GAS_API_URL = 'https://script.google.com/macros/s/AKfycbwU-nJJ30L4LKQmazH7dNsXzuvc4JfyetCZ-Q-BTDmTMlCjYZLPIoRGFtvI5tt3OmfP/exec';
 
-const APP_VERSION = '1.4.93';
+const APP_VERSION = '1.4.94';
 
 // 通信まわりの設定
 const GRADE_TIMEOUT_MS = 150000;        // 添削: 2分30秒で打ち切り
@@ -1059,13 +1059,12 @@ function renderThumbnails() {
 }
 
 async function readFile(file) {
-    const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-    });
-    return processImage(dataUrl);
+    const url = URL.createObjectURL(file);
+    try {
+        return await processImage(url);
+    } finally {
+        URL.revokeObjectURL(url);
+    }
 }
 
 function processImage(dataUrl, maxWidth = 1000, quality = 0.7) {
